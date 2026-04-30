@@ -67,6 +67,22 @@ unsafe impl Sync for RendererBridge {}
 
 pub type RendererPtr = *const Mutex<RendererBridge>;
 
+fn lock_bridge(bridge: RendererPtr) -> Option<std::sync::MutexGuard<'static, RendererBridge>> {
+    let bridge = unsafe { bridge.as_ref()? };
+    // SAFETY: `bridge` comes from `carbonyl_renderer_create` and is owned by the
+    // native side for the lifetime of callbacks into this module.
+    let bridge: &'static Mutex<RendererBridge> = unsafe { std::mem::transmute(bridge) };
+    bridge.lock().ok()
+}
+
+fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
+        return None;
+    }
+
+    unsafe { CStr::from_ptr(ptr).to_str().ok() }
+}
+
 impl<T: Copy> From<CPoint> for Point<T>
 where
     c_uint: Cast<T>,
@@ -153,8 +169,13 @@ fn main() -> io::Result<Option<i32>> {
 
 #[no_mangle]
 pub extern "C" fn carbonyl_bridge_main() {
-    if let Some(code) = main().unwrap() {
-        std::process::exit(code)
+    match main() {
+        Ok(Some(code)) => std::process::exit(code),
+        Ok(None) => (),
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "carbonyl bridge error: {err}");
+            std::process::exit(1)
+        }
     }
 }
 
@@ -212,22 +233,30 @@ pub extern "C" fn carbonyl_renderer_push_nav(
     can_go_back: bool,
     can_go_forward: bool,
 ) {
-    let (bridge, url) = unsafe { (bridge.as_ref(), CStr::from_ptr(url)) };
-    let (mut bridge, url) = (bridge.unwrap().lock().unwrap(), url.to_owned());
+    let Some(url) = cstr_to_str(url).map(str::to_owned) else {
+        return;
+    };
+    let Some(mut bridge) = lock_bridge(bridge) else {
+        return;
+    };
 
     bridge.renderer.render(move |renderer| {
-        renderer.push_nav(url.to_str().unwrap(), can_go_back, can_go_forward)
+        renderer.push_nav(&url, can_go_back, can_go_forward)
     });
 }
 
 #[no_mangle]
 pub extern "C" fn carbonyl_renderer_set_title(bridge: RendererPtr, title: *const c_char) {
-    let (bridge, title) = unsafe { (bridge.as_ref(), CStr::from_ptr(title)) };
-    let (mut bridge, title) = (bridge.unwrap().lock().unwrap(), title.to_owned());
+    let Some(title) = cstr_to_str(title).map(str::to_owned) else {
+        return;
+    };
+    let Some(mut bridge) = lock_bridge(bridge) else {
+        return;
+    };
 
-    bridge
-        .renderer
-        .render(move |renderer| renderer.set_title(title.to_str().unwrap()).unwrap());
+    bridge.renderer.render(move |renderer| {
+        let _ = renderer.set_title(&title);
+    });
 }
 
 #[no_mangle]
@@ -282,10 +311,20 @@ pub extern "C" fn carbonyl_renderer_draw_bitmap(
     callback: extern "C" fn(*const c_void),
     callback_data: *const c_void,
 ) {
-    let length = (pixels_size.width * pixels_size.height * 4) as usize;
-    let (bridge, pixels) = unsafe { (bridge.as_ref(), std::slice::from_raw_parts(pixels, length)) };
+    let Some(length) = (pixels_size.width as usize)
+        .checked_mul(pixels_size.height as usize)
+        .and_then(|v| v.checked_mul(4))
+    else {
+        return;
+    };
+    if pixels.is_null() {
+        return;
+    }
+    let Some(mut bridge) = lock_bridge(bridge) else {
+        return;
+    };
+    let pixels = unsafe { std::slice::from_raw_parts(pixels, length) };
     let callback_data = CallbackData(callback_data);
-    let mut bridge = bridge.unwrap().lock().unwrap();
 
     bridge.renderer.render(move |renderer| {
         renderer.draw_background(
